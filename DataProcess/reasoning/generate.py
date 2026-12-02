@@ -23,6 +23,7 @@ from core import (VERSION, SYSTEM, digest, sample_steps, parse_json, validate_no
 from teacher import TransformersTeacher, VLLMTeacher, check_weights
 from core import validate_expert_reason, validate_memory_reason, memory_steps
 from expert_progress import decomposition_prompt, validate_subtasks, progress_prompt, validate_progress
+from canonical_v5 import CANONICAL_VERSION, canonical_node_prompt, canonical_reason_text, validate_canonical_reason
 from response_reuse import load_responses, request_identity
 
 REUSED_RESPONSES = {}
@@ -64,11 +65,14 @@ def request_json(teacher, messages, validator, settings, output, retries):
             if attempt == retries:
                 raise
             # Make the repair explicit, without persisting an unbounded conversation.
-            if settings.get('expert_progress_v3') and response and response.get('text'):
+            if (settings.get('expert_progress_v3') or settings.get('canonical_v5')) and response and response.get('text'):
                 messages = original_messages + [{"role": "assistant", "content": response['text']}]
+            repair_hint = ""
+            if settings.get("canonical_v5") and "words" in str(exc):
+                repair_hint = " Shorten each field to about 8 words. Keep the route landmark and stop relation. Drop decorative details."
             messages = messages + [{"role": "user", "content":
                 f"The previous attempt failed validation: {exc}. Return the complete required JSON. "
-                "Use only the supplied frame IDs and allowed node types."}]
+                "Use only the supplied frame IDs and allowed node types." + repair_hint}]
         else:
             atomic(target, dict(request_id=key, messages=messages, settings=settings,
                                 image_files=images, parsed=value, response=response,
@@ -125,6 +129,7 @@ def annotate(plan, teacher, args, settings, output):
     if not causal:
         base.append({"role": "assistant", "content": json.dumps(overview, ensure_ascii=False)})
     results, previous, previous_step = [], None, None
+    is_canonical = causal and getattr(args, 'canonical_v5', False)
     structured = causal and getattr(args, 'expert_progress_v3', False)
     subtasks, subtasks_id, previous_state = [], None, None
     if structured and nodes:
@@ -137,24 +142,31 @@ def annotate(plan, teacher, args, settings, output):
         if str(node['step']) in exclusions:
             excluded_nodes.append(dict(step=node['step'], reason=exclusions[str(node['step'])]))
             continue
-        memory_update = causal and (getattr(args, 'memory_update_v2', False) or structured)
+        memory_update = causal and (getattr(args, 'memory_update_v2', False) or structured or is_canonical)
         history = (memory_steps(node['step'], args.history_frames, previous_step) if memory_update
                    else sample_steps(node['step'], args.history_frames))
-        prompt = node_prompt(plan['instruction'], node, previous, previous_step, plan['actions'], history,
-                             memory_update=memory_update)
-        if structured:
+        if is_canonical:
+            prompt = canonical_node_prompt(plan['instruction'], node, plan['actions'], history, previous, previous_step)
+        elif structured:
             prompt = progress_prompt(plan['instruction'], node, plan['actions'], history, subtasks, previous_state, previous_step)
+        else:
+            prompt = node_prompt(plan['instruction'], node, previous, previous_step, plan['actions'], history,
+                                 memory_update=memory_update)
         current = image_turn(prompt, images, history, 'causal history/current')
         end = node.get('correction_end_step')
         future = []
-        if end is not None and end > node['step']:
+        if not is_canonical and end is not None and end > node['step']:
             relative = sample_steps(end-node['step']-1, args.correction_frames)
             future = [i + node['step'] + 1 for i in relative]
             current['content'].extend(image_turn(
                 "Privileged future correction observations; NEVER cite as current evidence.",
                 images, future, 'future correction')['content'])
         try:
-            if structured:
+            if is_canonical:
+                step = node['step']
+                remaining = plan['actions'].index('stop', step) - step if 'stop' in plan['actions'][step:] else None
+                validator = lambda v: validate_canonical_reason(v, history, plan['instruction'], remaining, previous)
+            elif structured:
                 validator = lambda v: validate_progress(v, history, plan['actions'][node['step']], subtasks, previous_state)
             elif memory_update:
                 validator = lambda v: validate_memory_reason(v, history, plan['actions'][node['step']:node['step']+3], previous)
@@ -175,12 +187,12 @@ def annotate(plan, teacher, args, settings, output):
                             request_id=request_id, review_status="pending"))
         if structured:
             previous_state = value['progress_state']
-        previous, previous_step = reason_text(value), node['step']
+        previous, previous_step = (canonical_reason_text(value) if is_canonical else reason_text(value)), node['step']
     return dict(**{k: v for k, v in plan.items() if k != 'global_message'},
-                schema_version=VERSION, generation_status="complete", review_status="pending",
+                schema_version=CANONICAL_VERSION if is_canonical else VERSION, generation_status="partial" if is_canonical and failed_nodes else "complete", review_status="pending",
                 teacher=settings, generated_at=datetime.now(timezone.utc).isoformat(),
                 global_request_id=global_id, episode_summary=overview['episode_summary'], nodes=results,
-                segments=make_segments(results, frames),
+                segments=make_segments(results, frames, reason_fn=canonical_reason_text if is_canonical else reason_text),
                 teacher_has_future_context=not causal, failed_nodes=failed_nodes, excluded_nodes=excluded_nodes,
                 instruction_subtasks=subtasks, subtasks_request_id=subtasks_id,
                 warning="Draft labels. Schema/evidence-ID checks do not establish semantic correctness.")
@@ -229,6 +241,7 @@ def main():
     p.add_argument('--history-frames', type=int, default=8)
     p.add_argument('--memory-update-v2', action='store_true', help='Causal room nodes: recent consecutive frames, explicit memory update and stricter validation')
     p.add_argument('--expert-progress-v3', action='store_true', help='Same nodes, strict current action/STOP and evidenced subtask memory')
+    p.add_argument('--canonical-v5', action='store_true', help='Single-pass compact structured Scene/Progress/Plan reasoning with high-level Plan')
     p.add_argument('--retry-failed', action='store_true', help='Retry incomplete episodes using successful request caches')
     p.add_argument('--exclude-nodes', help='JSON dataset -> episode ID -> step -> reason')
     p.add_argument('--reuse-requests-from', help='Reuse exact model requests with matching image identities and generation settings; revalidate every response')
@@ -248,8 +261,10 @@ def main():
         p.error('Invalid limits/frame counts/token budget')
     if args.backend != 'vllm' and (args.workers != 1 or args.base_urls):
         p.error('Concurrent workers/replicas require vllm')
-    if args.expert_progress_v3 and not args.events_json:
-        p.error('--expert-progress-v3 requires supplied causal events')
+    if args.canonical_v5 and args.expert_progress_v3:
+        p.error('--canonical-v5 and --expert-progress-v3 are mutually exclusive')
+    if (args.expert_progress_v3 or args.canonical_v5) and not args.events_json:
+        p.error('--expert-progress-v3 / --canonical-v5 require supplied causal events')
     output = Path(args.output_dir).resolve(); output.mkdir(parents=True, exist_ok=True)
     # One writer per output directory, preventing duplicate expensive teacher calls.
     with (output / '.lock').open('w') as lock:
@@ -266,9 +281,10 @@ def run(args, output):
     settings = {k: getattr(args, k) for k in ('model', 'backend', 'base_url', 'served_model', 'max_pixels',
                 'max_new_tokens', 'max_context', 'global_frames', 'history_frames', 'correction_frames', 'max_nodes',
                 'gpu_memory_gib')}
-    settings.update(expert_progress_v3=getattr(args, 'expert_progress_v3', False), memory_update_v2=getattr(args, 'memory_update_v2', False), schema_version=VERSION, thinking=False, decoding='greedy',
+    is_can = getattr(args, 'canonical_v5', False)
+    settings.update(canonical_v5=is_can, expert_progress_v3=getattr(args, 'expert_progress_v3', False), memory_update_v2=getattr(args, 'memory_update_v2', False), schema_version=CANONICAL_VERSION if is_can else VERSION, thinking=False, decoding='greedy',
                     dtype='bfloat16',
-                    code_hash=digest({n: (HERE/n).read_text() for n in ('core.py', 'teacher.py', 'generate.py', 'expert_progress.py', 'response_reuse.py')}))
+                    code_hash=digest({n: (HERE/n).read_text() for n in ('core.py', 'teacher.py', 'generate.py', 'expert_progress.py', 'canonical_v5.py', 'response_reuse.py')}))
     settings['library_versions'] = {}
     for package in ('torch', 'transformers', 'accelerate', 'vllm'):
         try:
@@ -357,6 +373,18 @@ def run(args, output):
     summary = dict(wall_seconds=time.monotonic()-started, workers=args.workers, endpoints=endpoints,
                    processed=len(tasks), failures=failures, failed_nodes=sum(r.get('failed_nodes', 0) for r in results), results=results,
                    finished_at=datetime.now(timezone.utc).isoformat())
+    if is_can and not args.dry_run:
+        eligible = accepted = excluded = missing = 0
+        for result in results:
+            if result['status'] == 'failed':
+                missing += 1
+                continue
+            record = json.loads((output / 'episodes' / f"{digest(result['key'])}.json").read_text())
+            excluded += len(record['excluded_nodes'])
+            eligible += len(record['supplied_nodes']) - len(record['excluded_nodes'])
+            accepted += len(record['nodes'])
+        summary['node_coverage'] = dict(eligible_in_written_records=eligible, accepted=accepted,
+                                        excluded=excluded, failed=summary['failed_nodes'], unwritten_episodes=missing)
     atomic(output / 'run_summary.json', summary)
     if not args.dry_run:
         print(f'Exported {export_cot(output)} draft records to {output / "cot_new.json"}')

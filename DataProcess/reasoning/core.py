@@ -133,7 +133,7 @@ def validate_memory_reason(value, visible_steps, expert_actions, previous=None):
             raise ValueError('Overall task-completion claim lacks nearby expert STOP; state only the locally observed completed segment')
 
 
-def make_segments(nodes, nframes, window=5):
+def make_segments(nodes, nframes, window=5, reason_fn=reason_text):
     """Half-open ranges. New reasoning becomes available at its exact node, never earlier."""
     segments, previous, cursor, reference = [], None, 0, (0, -1)
     for i, node in enumerate(nodes):
@@ -144,7 +144,7 @@ def make_segments(nodes, nframes, window=5):
             segments.append(dict(start_step=cursor, end_step=t, content=previous,
                                  updated_content=None, type="only_act",
                                  reference_start_step=reference[0], reference_end_step=reference[1]))
-        updated = reason_text(node["reasoning"])
+        updated = reason_fn(node["reasoning"])
         end = min(t + window, nframes, nodes[i + 1]['step'] if i + 1 < len(nodes) else nframes)
         segments.append(dict(start_step=t, end_step=end, content=previous,
                              updated_content=updated, type=node["type"], index=t,
