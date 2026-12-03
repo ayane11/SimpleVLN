@@ -4,6 +4,27 @@
 
 ## 启动与续跑（Docker 内）
 
+### v5.5 失败节点的进度提示
+
+`annotate.py` 默认沿用 `generate.py` 的参数、提示和生成流程。对已有的
+canonical v5.5 结果，显式传入 `--failed-progress-prompt` 才会启用补标提示。
+它要求结合历史帧和当前帧判断子任务的完成条件，使 `progress` 与 `next_plan`
+描述同一位置。它只处理已有轨迹 JSON 中列入 `failed_nodes` 的步骤。
+
+在原模型服务运行时，从原实验目录执行：
+
+```bash
+python /workspace/VLN/code/SimpleVLN/DataProcess/reasoning/annotate.py \
+  --failed-progress-prompt --output-dir generation/dagger_r2r --workers 2 --retries 3
+```
+
+补标从 manifest 读取原模型和服务地址，使用原 v5.5 校验器。新节点带有
+`repair_prompt` 标记，已有成功节点保留原记录。结果写回同一轨迹 JSON，
+本轮结束后重新生成 `cot_index.json` 和 `cot_new.json`。原记录备份与本轮
+统计保存在数据集输出目录的 `failed_progress_repairs/<时间戳>/`。
+若仍有失败节点，导出完整轨迹后进程返回 1。标准 RxR 启动脚本也接受
+`bash run_rxr_v55.sh --failed-progress-prompt`，可自行启动原模型服务。
+
 ```bash
 cd /workspace/VLN/SimpleVLN
 bash DataProcess/reasoning/run_full.sh all
