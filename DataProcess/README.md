@@ -55,6 +55,24 @@ The default uses eight uniformly sampled history frames plus the current frame;
 at the first decision, the initial frame fills both history and current slots.
 `--max_history` changes the history count. `--seed` controls random action merging.
 
+### v5.6 reasoning samples
+
+Pass `--cot-index` with the intended annotation export, its matching `--dataset`
+key (`r2r`, `rxr`, `dagger_r2r`, or `dagger_rxr`), and `--soft-window`.
+For an ACTION choice inside a reasoning window, the converter samples the
+previous reasoning node from the same trajectory and instruction with probability
+0.30 in a regular window or 0.50 in a `correction_part1`, `correction_part2`,
+or `correction_tail` window. It keeps that node's plan and reports its age from
+the actual node step. The image sequence and expert action label still belong
+to the current frame. With no previous node, the converter uses the current
+window's memory. The printed counts show previous-memory selections out of
+eligible ACTION samples for each window type.
+
+The window entry still emits REASON, and its same-frame follow-up still uses the
+fresh memory. The separate `--empty-memory-drop-prob` applies outside the
+windows. Use a new output and rebuild the SFT cache to train on this sampling
+change. Existing reasoning annotations can be reused.
+
 ### Portable Image Paths
 
 `--relative_to` sets the root used for image paths in the exported JSON. For

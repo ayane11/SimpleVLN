@@ -151,22 +151,25 @@ class ConversionTests(unittest.TestCase):
         ann = self.root / 'r2r.json'
         ann.write_text(json.dumps([ep]))
         cot = self.root / 'cot_index.json'
-        cot.write_text(json.dumps({'["r2r","1",0]': {'instruction': 'go', 'segments': [
+        record = {'instruction': 'go', 'segments': [
             {'type': 'newroom', 'start_step': 4, 'end_step': 9, 'index': 4,
              'content': None, 'updated_content': 'Entered kitchen.'},
-        ]}}))
+        ]}
         out = self.root / 'out.json'
-        result = subprocess.run(
-            [sys.executable, str(ROOT / 'tool/convert_vln.py'),
-             '--annotation_path', str(ann), '--image_root', str(self.root),
-             '--output_path', str(out), '--cot-index', str(cot), '--dataset', 'r2r',
-             '--soft-window', '--empty-memory-drop-prob', '0.1'],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        rows = json.loads(out.read_text())
-        self.assertTrue(any(r['messages'][1]['value'].startswith('REASON: ') for r in rows))
-        self.assertTrue(any(r['messages'][1]['value'] == 'ACTION: stop' for r in rows))
+        for dataset in ('r2r', 'dagger_r2r', 'dagger_rxr'):
+            with self.subTest(dataset=dataset):
+                cot.write_text(json.dumps({f'["{dataset}","1",0]': record}))
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / 'tool/convert_vln.py'),
+                     '--annotation_path', str(ann), '--image_root', str(self.root),
+                     '--output_path', str(out), '--cot-index', str(cot), '--dataset', dataset,
+                     '--soft-window', '--empty-memory-drop-prob', '0.1'],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = json.loads(out.read_text())
+                self.assertTrue(any(r['messages'][1]['value'].startswith('REASON: ') for r in rows))
+                self.assertTrue(any(r['messages'][1]['value'] == 'ACTION: stop' for r in rows))
 
     def test_soft_window_post_entry_plan_alignment_and_nonzero_choice_age(self):
         # Actions after sentinel -1: 0=fwd, 1=fwd, 2=left, 3=fwd, 4=right, 5=fwd, 6=fwd, 7=stop
@@ -214,7 +217,7 @@ class ConversionTests(unittest.TestCase):
             # Entry frame w_start (002.jpg) must 100% deterministically emit REASON on choice turn.
             if frame == '002.jpg' and 'Choose whether' in user_text:
                 self.assertTrue(reply.startswith('REASON: '), (frame, user_text, reply))
-            # Inside the 5-frame window [2, 7), old memory ((none)) 100% maps to REASON and new memory 100% maps to ACTION.
+            # This is the first window, so ACTION has only the current node's memory available.
             if frame in expected_plan_by_frame and 'Choose whether' in user_text:
                 if 'Navigation memory: (none)' in user_text:
                     self.assertTrue(reply.startswith('REASON: '), (frame, user_text, reply))
@@ -233,6 +236,55 @@ class ConversionTests(unittest.TestCase):
                 self.assertIn('updated 0 steps ago', follow_up['messages'][0]['value'])
                 self.assertIn(expected_plan, follow_up['messages'][0]['value'])
                 self.assertFalse(follow_up['messages'][1]['value'].startswith(('ACTION:', 'REASON:')))
+
+    def test_soft_window_previous_node_sampling_thresholds(self):
+        self.frames('scene_1', 6)
+        ep = self.episode(actions=[-1, 1, 2, 3, 1, 2, 0])
+        # The prior node was recorded on frame 2. Its old plan should be visible
+        # unchanged even when it conflicts with the current stop label.
+        oldest = 'Scene: Stairs. Progress: At the landing. Plan: Approach the hall.'
+        previous = 'Entered the hall. The next plan is to move forward.'
+        current = 'Scene: Sink. Progress: Beside the basin. Plan: Wait by the sink.'
+        segments = [
+            dict(type='newroom', index=0, start_step=0, end_step=2, updated_content=oldest),
+            dict(type='newroom', index=2, start_step=2, end_step=4, updated_content=previous),
+            dict(type='newroom', index=4, start_step=4, end_step=-1, updated_content=current),
+        ]
+        index = {'["dagger_r2r","1",0]': dict(instruction='go', segments=segments)}
+        for kind in ('newroom', 'correction_part1', 'correction_part2', 'correction_tail'):
+            threshold = 0.30 if kind == 'newroom' else 0.50
+            for draw, use_previous in ((threshold - 0.001, True), (threshold, False)):
+                with self.subTest(kind=kind, draw=draw):
+                    segments[-1]['type'] = kind
+                    rows = []
+                    rng = random.Random(7)
+                    with patch.object(rng, 'random', return_value=draw), \
+                            patch.object(vln, 'soft_window_reason_prob', return_value=0), \
+                            patch.object(vln, 'MAX_ACTIONS_PER_SAMPLE', 1):
+                        vln.convert_episode_vln(ep, self.root, rows, cot_index=index,
+                                                dataset='dagger_r2r', soft_window=True,
+                                                sampling_rng=rng)
+
+                    def turns_at(step):
+                        return [(r['messages'][0]['value'], r['messages'][1]['value']) for r in rows
+                                if Path(r['images'][-1]).name == f'{step:03d}.jpg']
+
+                    # No earlier node exists in the first window, even on a low draw.
+                    [(prompt, reply)] = turns_at(1)
+                    self.assertIn(oldest, prompt)
+                    self.assertEqual(reply, 'ACTION: turn left 15 degree')
+                    # The entry and same-frame follow-up still use their original protocol.
+                    [(_, reason), (same_frame, action)] = turns_at(4)
+                    self.assertEqual(reason, 'REASON: ' + current)
+                    self.assertIn('updated 0 steps ago): ' + current, same_frame)
+                    self.assertEqual(action, 'turn left 15 degree')
+                    # Only the memory may vary. The image, expert action and turn count agree.
+                    [(prompt, reply)] = turns_at(5)
+                    self.assertEqual(reply, 'ACTION: stop')
+                    self.assertNotIn(oldest, prompt)
+                    self.assertIn('updated 3 steps ago): ' + previous if use_previous
+                                  else 'updated 1 step ago): ' + current, prompt)
+                    self.assertNotIn(current if use_previous else previous, prompt)
 
     def test_missing_frames_are_not_padded_for_movement(self):
         self.frames('scene_1', 1)

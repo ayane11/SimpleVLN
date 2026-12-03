@@ -30,6 +30,8 @@ VLN_PROMPT_TEMPLATE = (
 MAX_HISTORY = 8
 MAX_ACTIONS_PER_SAMPLE = 3
 COMBINE_PROB = 0.7
+P_OLD_THOUGHT_TO_ACT = 0.30
+P_OLD_THOUGHT_TO_ACT_CORRECTION = 0.50
 
 
 def normalize_pair(images):
@@ -129,6 +131,7 @@ def _build_soft_windows(segments, total_steps, default_width=5):
             w_end = min(total_steps, step + 1)
         raw.append({
             'index': step,
+            'type': segment['type'],
             'start_step': w_start,
             'end_step': w_end,
             'updated_content': clean_reasoning_update(update),
@@ -254,17 +257,27 @@ def convert_episode_vln(episode, image_root, out_samples, max_history=None, *,
                             if has_stop:
                                 stats['action_after_reason_stop'] += 1
                     else:
-                        # Inside (w_start, w_end), old memory is 100% supervised as REASON above;
-                        # ACTION supervision in the window exclusively pairs with fresh new memory (1..4 steps ago).
-                        ref_step = rng.randrange(w_start, start)
-                        ctx_memory = rewrite_next_plan(active_win['updated_content'], action_texts[ref_step])
-                        ctx_steps_ago = start - ref_step
-                        decision = prompt + memory_prompt(ctx_memory, steps_ago=ctx_steps_ago)
+                        correction = active_win['type'].startswith('correction_')
+                        prob = P_OLD_THOUGHT_TO_ACT_CORRECTION if correction else P_OLD_THOUGHT_TO_ACT
+                        use_previous = bool(memory) and rng.random() < prob
+                        if use_previous:
+                            # Keep the previous node's recorded plan even if it conflicts with this action.
+                            context = memory_prompt(memory, steps_ago=start - last_reason_step,
+                                                    strip_stale_plan=False)
+                        else:
+                            ref_step = rng.randrange(w_start, start)
+                            ctx_memory = rewrite_next_plan(active_win['updated_content'], action_texts[ref_step])
+                            context = memory_prompt(ctx_memory, steps_ago=start - ref_step)
+                        decision = prompt + context
                         turns.append((decision, 'ACTION: ' + action))
                         if stats is not None:
+                            if memory:
+                                kind = 'correction' if correction else 'normal'
+                                stats[f'window_{kind}_eligible'] += 1
+                                stats[f'window_{kind}_previous'] += int(use_previous)
                             stats['choice_action_stop' if has_stop else 'choice_action_move'] += 1
                 else:
-                    # AwareVLN only_act supervision: P_OLD_THOUGHT_TO_ACT = 1 - empty_memory_drop_prob (0.9).
+                    # Outside the windows, only_act has its own memory dropout policy.
                     if memory and empty_memory_drop_prob > 0.0 and rng.random() < empty_memory_drop_prob:
                         ctx_memory = ''
                         ctx_steps_ago = None
@@ -341,7 +354,7 @@ def main():
     parser.add_argument("--max_history", type=int, default=8, help="Number of history frames to sample (default: 8)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--cot-index", type=Path, help="Combined reasoning exports/cot_index.json")
-    parser.add_argument("--dataset", choices=("r2r", "rxr"))
+    parser.add_argument("--dataset", choices=("r2r", "rxr", "dagger_r2r", "dagger_rxr"))
     parser.add_argument("--action-control", action="store_true",
                         help="Use the same annotated trajectories and chunk boundaries with plain action targets")
     parser.add_argument("--soft-window", action="store_true",
@@ -402,6 +415,10 @@ def main():
                 f"empty_memory_dropped={stats['empty_memory_dropped']}, "
                 f"total_emitted={len(samples)}"
             )
+            if args.soft_window:
+                for kind in ('normal', 'correction'):
+                    print(f"{kind} window ACTION samples with previous-node memory: "
+                          f"{stats[f'window_{kind}_previous']}/{stats[f'window_{kind}_eligible']} eligible")
 
     if not samples:
         parser.error("No valid samples were produced; check annotations and frame paths")
