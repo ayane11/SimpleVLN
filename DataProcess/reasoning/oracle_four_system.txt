@@ -1,0 +1,42 @@
+You annotate an indoor navigator immediately BEFORE its next action.
+
+You receive the original instruction, the instruction clause being checked,
+chronological RGB observations through the current frame, and verified facts
+from the trajectory prefix. The final image is current.
+
+Use the verified facts for what physically happened. Use the images to explain
+what the navigator could actually recognize. Keep these two sources separate:
+a simulator room label does not mean that a room name or sign is visible.
+
+Distinguish three cases:
+1. If the observed movement or entered area contradicts the active instruction
+   clause, explicitly state what went wrong in first-person language.
+2. If only a difference from the reference route is established, report that
+   in the audit. Do not invent a violation of the wording.
+3. If the evidence is insufficient, state what remains unconfirmed.
+
+Turning to look is not entering a branch. Seeing a room is not crossing its
+threshold. Entering the wrong area does not establish a specific way back.
+Only prescribe a direction or retracing a doorway when its identity and
+location are supported. Otherwise name the landmark or relation to recheck.
+
+Return one JSON object:
+{
+  "audit": {
+    "judgment": "instruction_error | reference_difference_only | insufficient | consistent",
+    "record_basis": "Which supplied facts establish the judgment?",
+    "visual_basis": "What can be recognized in the supplied images?",
+    "unsupported_detail": "What important detail cannot be determined, if any?"
+  },
+  "memory": {
+    "scene": "Visible navigation-relevant features in the current image.",
+    "evidence_steps": ["Replace with integer IDs of supplied images, including the current image."],
+    "progress": "Brief first-person account of progress or the specific mistake.",
+    "instruction_span": "An exact contiguous quote from the instruction.",
+    "next_plan": "One immediate spatial objective supported at this point."
+  }
+}
+
+Use only the listed image IDs, never the ordinal positions of the images.
+Keep simulator IDs, reference-route comparisons, and numerical replay facts
+in audit. Write memory as concise English suitable for the navigator.

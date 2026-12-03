@@ -7,6 +7,7 @@ import sys
 import traceback
 import time
 import random
+import re
 import threading
 import copy
 from concurrent.futures import ThreadPoolExecutor
@@ -39,7 +40,178 @@ def atomic(path, value):
     write_samples(str(path), value)
 
 
-def request_json(teacher, messages, validator, settings, output, retries):
+
+_SCENE_RETRY = "Edit only the scene field of the previous complete navigation record."
+_REPEAT_RETRY = "The scene, progress and next_plan all repeated the previous accepted memory."
+_REPEAT_ERROR = "All three fields repeat the previous memory; re-evaluate the current view"
+_FIELD_ERR = re.compile(r"(scene|progress|next_plan|Total word count) must be (\d+)-(\d+) words, got (\d+)")
+_LENGTH_FIELDS = ("scene", "progress", "next_plan")
+_LENGTH_PREFIX = {
+    "scene": _SCENE_RETRY,
+    "progress": "Edit only the progress field of the previous complete navigation record.",
+    "next_plan": "Edit only the next_plan field of the previous complete navigation record.",
+    "total": "Shorten the three prose fields of the previous complete navigation record.",
+}
+
+class _SceneRetryError(ValueError):
+    pass
+
+
+class _LengthPatchError(ValueError):
+    def __init__(self, mode, message):
+        super().__init__(message)
+        self.mode = mode
+
+
+def _length_mode(messages):
+    if not (len(messages) >= 2 and messages[-2]["role"] == "assistant" and messages[-1]["role"] == "user"
+            and isinstance(messages[-1]["content"], str)):
+        return None
+    return next((k for k, prefix in _LENGTH_PREFIX.items() if messages[-1]["content"].startswith(prefix)), None)
+
+
+_RETRY_BUDGET_MARK = "Enforced limits on your reply:"
+_RETRY_CAPS = {"scene": 18, "progress": 16, "next_plan": 11}
+
+
+def _retry_bounds(mode, anchor):
+    """Caps apply only to newly requested patches, never original or archived prose."""
+    if mode == "total":
+        return {k: (3, _RETRY_CAPS[k]) for k in _LENGTH_FIELDS}
+    frozen = sum(len(anchor[k].split()) for k in _LENGTH_FIELDS if k != mode)
+    # If no value for one field can satisfy both the total and local budgets,
+    # allow changing all three instead of asking for an impossible patch.
+    lower, upper = max(3, 15 - frozen), min(_RETRY_CAPS[mode], 65 - frozen)
+    return {mode: (lower, upper)} if lower <= upper else {}
+
+
+def _length_feedback(mode, previous_raw, err):
+    fields = _LENGTH_FIELDS if mode == "total" else (mode,)
+    keys = ", ".join('"' + k + '"' for k in fields)
+    intro = ("Return a JSON object containing exactly these three string keys in order: " + keys + ". "
+             if mode == "total" else "Return a JSON object containing exactly one string key: " + keys + ". ")
+    scene_limit = "3 to 27 (fewer than 28)" if mode == "scene" else "3 to 28"
+    # A single-field reply is merged with its immutable anchor before all normal checks.
+    counts = {}
+    try:
+        record = parse_json(previous_raw)
+        counts = {k: len(record[k].split()) for k in _LENGTH_FIELDS}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    targets = {
+        "scene": "Aim for 12 to 18 words. Keep one or two visible route landmarks and their spatial relation.",
+        "progress": "Aim for 10 to 16 words. Keep the observed position or progress relative to the route landmark.",
+        "next_plan": "Aim for 6 to 11 words. Keep the immediate spatial objective and any needed direction or stop relation.",
+        "total": "Aim for scene 12 to 18, progress 10 to 16, and next_plan 6 to 11 words (28 to 45 combined).",
+    }
+    budget = ""
+    if counts:
+        budget = " Previous word counts: " + ", ".join(f"{k} {v}" for k, v in counts.items()) + "."
+        if mode != "total":
+            other = sum(v for k, v in counts.items() if k != mode)
+            upper = min({"scene": 27, "progress": 28, "next_plan": 26}[mode], 65 - other)
+            lower = max(3, 15 - other)
+            if upper >= lower:
+                budget += f" With the other fields unchanged, use {lower} to {upper} words for {mode}."
+    try:
+        limits = _retry_bounds(mode, record)
+    except (UnboundLocalError, KeyError, TypeError, AttributeError):
+        limits = {k: (3, _RETRY_CAPS[k]) for k in fields}
+    if not limits:  # immutable fields leave no feasible single-slot budget
+        return _length_feedback("total", previous_raw, err)
+    enforced = ", ".join(f"{k} {lo}–{hi} words" for k, (lo, hi) in limits.items())
+    return (_LENGTH_PREFIX[mode] + " " + intro +
+            f"Word limits in the assembled record: scene {scene_limit}, progress 3 to 28, next_plan 3 to 26; "
+            "scene + progress + next_plan 15 to 65 English words in total. Count whitespace-separated words. "
+            + targets[mode] + budget + " Omit decorative details, redundant wording and filler. "
+            "Keep the same supported meaning; do not introduce movement, landmarks or directions. "
+            "All fields not requested are preserved. Validation feedback: " + err +
+            ". " + _RETRY_BUDGET_MARK + " " + enforced +
+            (". The three revised fields together must contain 15–45 words." if mode == "total" else ".") +
+            " Use one short clause per requested field. Keep the most relevant landmark and route relation. "
+            "Count silently before returning just the JSON.")
+
+
+def canonical_retry_messages(original_messages, previous_raw, error, *, previous_step=None, current_step=None):
+    """Target overlong canonical text or three-field repetition after initial validation. Keep the original ordered image inputs."""
+    err = str(error)
+    m = _FIELD_ERR.fullmatch(err)
+    if isinstance(error, _SceneRetryError):
+        mode = "scene"
+    elif isinstance(error, _LengthPatchError):
+        mode = error.mode
+    elif m and int(m[4]) > int(m[3]):
+        mode = "total" if m[1] == "Total word count" else m[1]
+    else:
+        mode = None
+    if mode is not None:
+        feedback = _length_feedback(mode, previous_raw, err)
+    elif err == _REPEAT_ERROR:
+        frames = set()
+        text = ""
+        for msg in original_messages:
+            if msg["role"] != "user" or not isinstance(msg["content"], list):
+                continue
+            parts = [c["text"] for c in msg["content"] if c.get("type") == "text"]
+            if parts:
+                text = parts[0]
+                frames.update(int(m[1]) for s in parts if (m := re.fullmatch(r"causal history/current: step=(\d+)", s)))
+        if current_step is None and frames:
+            current_step = max(frames)
+        age = re.search(r"\nPrevious navigation memory \((\d+) steps ago,", text)
+        if previous_step is None and age and current_step is not None:
+            previous_step = current_step - int(age[1])
+        if previous_step in frames and current_step in frames:
+            compare = f"Compare the image at step {previous_step} (the previous accepted memory) with the current image at step {current_step}."
+        else:
+            compare = "Compare the supplied earlier images and the current image against the previous accepted memory."
+        feedback = (_REPEAT_RETRY + " " + compare + " Recheck which landmarks are visible now and whether your position, facing direction or relationship to the next landmark has visibly changed. "
+                    "Update only fields affected by the evidence. You may keep the same plan if the objective remains the same. "
+                    "A forward command alone does not prove displacement. Do not invent progress, add generic filler, or rephrase solely to make the text different. "
+                    "If you see no meaningful change, do not claim one. Cite only supplied frame IDs in evidence_steps. Return the complete original five-field JSON schema.")
+    else:
+        return None
+    return original_messages + [{"role": "assistant", "content": previous_raw}, {"role": "user", "content": feedback}]
+
+
+def _is_scene_retry(messages):
+    return _length_mode(messages) == "scene"
+
+
+def parse_targeted_retry(response_text, messages):
+    """Merge a scoped length patch into its full-record anchor before normal validation."""
+    mode = _length_mode(messages)
+    if mode is None:
+        return parse_json(response_text)
+    anchor = parse_json(messages[-2]["content"])
+    keys = _LENGTH_FIELDS if mode == "total" else (mode,)
+    try:
+        patch = parse_json(response_text)
+        if set(patch) != set(keys) or any(not isinstance(patch[k], str) for k in keys):
+            raise ValueError("Return only the requested string fields: " + ", ".join(keys) + ".")
+        if _RETRY_BUDGET_MARK in messages[-1]["content"]:
+            limits = _retry_bounds(mode, anchor)
+            if not limits:
+                raise ValueError("Cannot meet the full record budget by editing only this field.")
+            sizes = {k: len(patch[k].split()) for k in keys}
+            issues = [f"{k} has {sizes[k]} words; use {lo} to {hi}" for k, (lo, hi) in limits.items()
+                      if not lo <= sizes[k] <= hi]
+            if mode == "total" and not 15 <= sum(sizes.values()) <= 45:
+                issues.append(f"all three have {sum(sizes.values())} words; use 15 to 45")
+            if issues:
+                raise ValueError(". ".join(issues))
+        elif mode == "scene":
+            words = len(patch["scene"].split())
+            if not 3 <= words < 28:
+                raise ValueError(f"The revised scene has {words} words. Aim for 12 to 18 and use 3 to 27.")
+    except ValueError as exc:
+        if mode == "scene":
+            raise _SceneRetryError(str(exc)) from exc
+        raise _LengthPatchError(mode, str(exc)) from exc
+    return {**anchor, **patch}
+
+
+def request_json(teacher, messages, validator, settings, output, retries, *, previous_step=None, current_step=None):
     """Validated requests cached independently, so a failed node does not lose global work."""
     images = [file_identity(c['image']) for m in messages if isinstance(m['content'], list)
               for c in m['content'] if c['type'] == 'image']
@@ -51,25 +223,50 @@ def request_json(teacher, messages, validator, settings, output, retries):
         return cached['parsed'], key
     attempts = []
     original_messages = messages
+    seen_repeat_requests = set()
     for attempt in range(retries + 1):
         response = None
+        value = None
         try:
             response = copy.deepcopy(REUSED_RESPONSES.get(request_identity(messages, images, settings)))
             if response is None:
                 response = teacher.generate(messages)
-            value = parse_json(response['text'])
+            value = (parse_targeted_retry(response['text'], messages) if settings.get('canonical_v5')
+                     else parse_json(response['text']))
             validator(value)
         except Exception as exc:
             attempts.append(dict(attempt=attempt, response=response, error=f"{type(exc).__name__}: {exc}"))
             atomic(output / "errors" / f"{key}.json", dict(messages=messages, settings=settings, attempts=attempts))
             if attempt == retries:
                 raise
+            raw = response.get('text') if response else None
+            if settings.get('canonical_v5') and raw:
+                if _length_mode(messages) is not None:
+                    # For malformed length patches, retain the original full-record anchor.
+                    # After a successful patch, the ordinary validator may flag another field.
+                    raw = (messages[-2]["content"] if value is None
+                           else json.dumps(value, ensure_ascii=False, separators=(',', ':')))
+                feedback = canonical_retry_messages(original_messages, raw, exc, previous_step=previous_step, current_step=current_step)
+                if feedback is not None:
+                    if str(exc) == _REPEAT_ERROR:
+                        identity = request_identity(feedback, images, settings)
+                        if identity in seen_repeat_requests:
+                            atomic(output / "errors" / f"{key}.json", dict(messages=messages, settings=settings, attempts=attempts,
+                                   retry_stop_reason="identical_repeat_repair_request"))
+                            raise
+                        seen_repeat_requests.add(identity)
+                    messages = feedback
+                    continue
             # Make the repair explicit, without persisting an unbounded conversation.
-            if (settings.get('expert_progress_v3') or settings.get('canonical_v5')) and response and response.get('text'):
-                messages = original_messages + [{"role": "assistant", "content": response['text']}]
+            if (settings.get('expert_progress_v3') or settings.get('canonical_v5')) and raw:
+                messages = original_messages + [{"role": "assistant", "content": raw}]
             repair_hint = ""
             if settings.get("canonical_v5") and "words" in str(exc):
-                repair_hint = " Shorten each field to about 8 words. Keep the route landmark and stop relation. Drop decorative details."
+                n = re.search(r"must be (\d+)-(\d+) words, got (\d+)", str(exc))
+                if n and int(n[3]) < int(n[1]):
+                    repair_hint = " Add the supported position or landmark to the short field without inventing detail."
+                else:
+                    repair_hint = " Shorten the overlong field. Keep the route landmark and stop relation; drop decorative details."
             messages = messages + [{"role": "user", "content":
                 f"The previous attempt failed validation: {exc}. Return the complete required JSON. "
                 "Use only the supplied frame IDs and allowed node types." + repair_hint}]

@@ -14,7 +14,7 @@ _ATOMIC_TEMPLATE_RE = re.compile(
     r"\bthe next plan is to (?:move forward|turn left|turn right|stop(?:\s+and\s+wait)?)\b",
     re.IGNORECASE,
 )
-_METRIC_UNIT_RE = re.compile(r"\b\d+\s*(?:cm|centimeters?|deg|degrees?)\b", re.IGNORECASE)
+_METRIC_UNIT_RE = re.compile(r"(?<![\w.])([0-9]+(?:\.[0-9]+)?)[\s-]*(cm|centimeters?|deg|degrees?)\b", re.IGNORECASE)
 _BARE_ATOM_PART = (
     r"(?:to\s+)?(?:(?:move|walk|go|proceed|continue|head)\s+)?"
     r"(?:forward|straight|ahead|left|right|back|around)"
@@ -26,6 +26,89 @@ _BARE_MOVEMENT_RE = re.compile(
 )
 _BARE_TURN_OR_STOP_RE = _BARE_MOVEMENT_RE
 
+
+# Deterministic formatting only. Keep raw model text in the request audit.
+_WORD = re.compile(r"\w+(?:['’]\w+)*", re.UNICODE)
+# Source misspellings with unambiguous corrections in the observed R2R data.
+_SOURCE_TYPOS = {"atnd": "and", "staright": "straight", "wat": "wait", "ithrough": "through"}
+_SHORT_STOPS = {
+    "stop": "Stop at the current position.",
+    "stop moving": "Stop at the current position.",
+    "stop here": "Stop at the current position.",
+    "wait": "Wait at the current position.",
+    "wait here": "Wait at the current position.",
+    "stop and wait": "Stop and wait at the current position.",
+}
+
+
+def _source_span(proposed, instruction):
+    """Return a literal source slice. Never splice words or infer a landmark."""
+    if not isinstance(proposed, str) or not proposed.strip():
+        raise ValueError("Copy a nonempty instruction_span verbatim from the instruction.")
+    proposed = proposed.strip()
+    if not _WORD.search(proposed):
+        raise ValueError("Copy an instruction_span containing words from the instruction.")
+    if re.search(r"(?<!\w)" + re.escape(proposed) + r"(?!\w)", instruction):
+        return proposed
+    src = list(_WORD.finditer(instruction))
+    source = [m.group().casefold() for m in src]
+    words = [m.group().casefold() for m in _WORD.finditer(proposed)]
+    if not words:
+        raise ValueError("Copy an instruction_span containing words from the instruction.")
+
+    def extract(start, n):
+        end = src[start+n-1].end()
+        # Include terminal punctuation if the model quoted it, retaining source spacing.
+        if proposed[-1] in ".?!":
+            punct = re.match(r"\s*[.?!]", instruction[end:])
+            if punct:
+                end += punct.end()
+        return instruction[src[start].start():end]
+
+    def hits(query, text):
+        return [i for i in range(len(text)-len(query)+1)
+                if text[i:i+len(query)] == query]
+
+    matches = hits(words, source)
+    if matches:
+        slices = {extract(i, len(words)) for i in matches}
+        if len(slices) == 1:
+            return slices.pop()
+    if len(words) >= 4:
+        fixed = [_SOURCE_TYPOS.get(w, w) for w in source]
+        # In this source "Wake until you see ..." is the unusual verb spelling.
+        for i, w in enumerate(source):
+            if source[i:i+4] == ["wake", "until", "you", "see"]:
+                fixed[i] = "wait"
+        matches = hits(words, fixed)
+        if len(matches) == 1:
+            return extract(matches[0], len(words))
+        # Some R2R quotes correct sentence-initial "Wake until you see ..."
+        # to "Walk ...". Restore the original spelling only when the complete
+        # remaining quoted phrase identifies one continuous source interval.
+        if len(words) >= 8 and words[:4] == ["walk", "until", "you", "see"]:
+            candidates = hits(["wake", *words[1:]], source)
+            if len(candidates) == 1:
+                start = candidates[0]
+                prefix = instruction[:src[start].start()].rstrip()
+                if not prefix or prefix.endswith((".", "!", "?")):
+                    return extract(start, len(words))
+        # The model sometimes prepends "Walk" to a unique quoted prepositional
+        # phrase. Drop only that generic verb, never a qualifier, negation or turn.
+        if (len(words) >= 6 and words[0] in {"walk", "go", "proceed", "move"}
+                and words[1] in {"toward", "towards", "into"}):
+            matches = hits(words[1:], source)
+            if len(matches) == 1 and matches[0] > 0 and source[matches[0]-1] in {"and", "then"}:
+                # An omitted lead-in must not drop a negation or exception.
+                lead = re.split(r"[.!?;]", instruction[:src[matches[0]].start()])[-1]
+                if not re.search(r"\b(not|never|avoid|except|instead|without|don.t)\b", lead, re.I):
+                    return extract(matches[0], len(words)-1)
+    raise ValueError("Copy one contiguous instruction_span from the original instruction, "
+                     "including its spelling. Do not join clauses or add a direction.")
+
+
+def _quantity(m):
+    return m.group(1), "angle" if m.group(2).lower().startswith("deg") else "length"
 
 def action_runs_compact(actions):
     """Run-length encode a sequence of action strings for compact prompt display."""
@@ -79,7 +162,7 @@ Allowed evidence IDs: {history_steps}; current ID: {t}."""
 
 
 def validate_canonical_reason(value, visible_steps, instruction, remaining, previous=None):
-    """Validate structured canonical v5 output length, high-level Plan rule, evidence, and STOP causality."""
+    """Validate the structured memory. Demonstration STOP timing does not affect acceptance."""
     if not isinstance(value, dict):
         raise ValueError("Expected a JSON object")
 
@@ -90,18 +173,20 @@ def validate_canonical_reason(value, visible_steps, instruction, remaining, prev
         if not isinstance(value.get(key), str) or not value[key].strip():
             raise ValueError(f"Missing nonempty {key}")
 
+    span = _source_span(value.get("instruction_span"), instruction)
     scene = _clean_slot(value["scene"])
     progress = _clean_slot(value["progress"])
-    next_plan = _clean_slot(value["next_plan"])
-
-    if _BARE_MOVEMENT_RE.match(next_plan) or _BARE_TURN_OR_STOP_RE.match(next_plan):
-        raise ValueError("next_plan must describe a spatial/landmark goal, not a bare atomic movement")
+    plan = _SHORT_STOPS.get(_clean_slot(value["next_plan"]).rstrip(".").casefold(), value["next_plan"])
+    next_plan = _clean_slot(plan)
 
     if not 3 <= len(scene.split()) <= 28:
         raise ValueError(f"scene must be 3-28 words, got {len(scene.split())}")
     if not 3 <= len(progress.split()) <= 28:
         raise ValueError(f"progress must be 3-28 words, got {len(progress.split())}")
-    if not 3 <= len(next_plan.split()) <= 26:
+    short_goal = re.fullmatch(r"(?:enter|exit|approach|pass|cross|ascend|descend) "
+                              r"(?:stairs?|staircase|hallway|door(?:way)?|corridor|bedroom|"
+                              r"bathroom|kitchen|room|landing|lobby|porch|patio|garage)", next_plan.rstrip("."), re.I)
+    if not short_goal and not 3 <= len(next_plan.split()) <= 26:
         raise ValueError(f"next_plan must be 3-26 words, got {len(next_plan.split())}")
 
     combined = f"Scene: {scene} Progress: {progress} Plan: {next_plan}"
@@ -125,23 +210,21 @@ def validate_canonical_reason(value, visible_steps, instruction, remaining, prev
     for field_name, field_val in (("progress", progress), ("next_plan", next_plan)):
         if _ATOMIC_TEMPLATE_RE.search(field_val):
             raise ValueError(f"{field_name} must not use atomic 'The next plan is to ...' template")
-        if _METRIC_UNIT_RE.search(field_val):
-            raise ValueError(f"{field_name} must not contain numeric step units (cm/degrees)")
+        allowed = {_quantity(m) for m in _METRIC_UNIT_RE.finditer(span)}
+        if any(_quantity(m) not in allowed for m in _METRIC_UNIT_RE.finditer(field_val)):
+            raise ValueError(f"{field_name} contains a numeric motion unit absent from the quoted instruction_span. Use the landmark objective instead.")
 
-    if _BARE_MOVEMENT_RE.match(next_plan) or _BARE_TURN_OR_STOP_RE.match(next_plan):
-        raise ValueError("next_plan must describe a spatial/landmark goal, not a bare atomic movement")
+    if _BARE_MOVEMENT_RE.match(next_plan):
+        raise ValueError("Name the spatial objective or visible landmark of this movement in next_plan; do not just list actions.")
 
     if previous:
         norm = lambda s: re.sub(r"\W+", " ", s.lower()).strip()
         if norm(combined) == norm(previous):
             raise ValueError("All three fields repeat the previous memory; re-evaluate the current view")
 
-    span = value.get('instruction_span')
-    if not isinstance(span,str) or not normalize(span) or normalize(span) not in normalize(instruction):
-        raise ValueError('Copy the instruction_span exactly from the supplied instruction, without ellipses or paraphrase.')
-    if remaining is not None and (remaining == 0 or remaining >= 4) and check(value, remaining == 0, remaining):
-        feedback = "Describe the instructed stopping relation without further travel." if remaining == 0 else "The previous answer asserted completion. Re-examine the distance to the landmark in the current image. Describe the observed position in progress. Select the approach clause from the instruction for instruction_span. Write next_plan as an imperative stating the remaining spatial objective. Remove any claim that the agent is already at its endpoint. Do not repeat the rejected answer."
-        raise ValueError("Stopping conflict: " + feedback)
+    # STOP timing is review-only. Preserve the teacher answer even when it differs from the demonstration.
+    # request_json stores the validated dictionary; keep the original response for audit.
+    value["instruction_span"], value["next_plan"] = span, plan
     return value
 
 
